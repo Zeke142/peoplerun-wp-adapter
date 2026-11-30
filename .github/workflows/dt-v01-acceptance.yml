@@ -1,0 +1,41 @@
+name: Durable Transaction v0.1 isolated acceptance
+on:
+  push:
+    branches: [dt-v01-acceptance]
+    paths: [.github/workflows/dt-v01-acceptance.yml]
+permissions:
+  contents: write
+jobs:
+  dt:
+    if: github.repository == 'Zeke142/peoplerun-wp-adapter' && github.event.repository.visibility == 'public' && github.run_attempt == 1 && github.event.created == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Checkout exact wrapper
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Receive encrypted archive
+        env:
+          O01_HANDSHAKE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          path=$(mktemp -d "$RUNNER_TEMP/dt-v01.XXXXXX")
+          printf 'DT_PRIVATE_DIR=%s\n' "$path" >> "$GITHUB_ENV"
+          /usr/bin/python3 .github/dt/private_receive.py "$path/input.zip"
+      - name: Execute DT01 through DT15
+        run: bash .github/dt/run.sh "$DT_PRIVATE_DIR/input.zip"
+      - name: Verify private workspace teardown
+        if: always()
+        run: |
+          set -euo pipefail
+          case "${DT_PRIVATE_DIR:-}" in
+            "$RUNNER_TEMP"/dt-v01.*)
+              rm -rf -- "$DT_PRIVATE_DIR"
+              test ! -e "$DT_PRIVATE_DIR"
+              echo 'DT_PRIVATE_TEARDOWN PASS'
+              ;;
+            "") echo 'DT_PRIVATE_WORKSPACE_NOT_CREATED' ;;
+            *) exit 1 ;;
+          esac

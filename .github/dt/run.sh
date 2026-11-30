@@ -54,24 +54,67 @@ set -eu
 umask 077
 export PHP_INI_SCAN_DIR=/etc/php84/conf.d
 cd /work
+stage=archive-extraction
+report_failure() {
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'DT_STARTUP %s FAIL exit=%s\n' "$stage" "$rc"
+    for log in extract db-init db-server db-error readiness provisioning innodb php harness; do
+      file="/work/$log.log"
+      [ -s "$file" ] || continue
+      printf 'DT_FAILURE_LOG %s bytes=%s\n' "$log" "$(wc -c < "$file" | tr -d ' ')"
+      # Emit only fixed categories. MariaDB errors can embed SQL or credentials.
+      grep -Eqi 'permission denied|operation not permitted|read-only file system' "$file" && printf 'DT_FAILURE_CATEGORY %s permissions\n' "$log"
+      grep -Eqi 'unknown (option|variable)|unrecognized option' "$file" && printf 'DT_FAILURE_CATEGORY %s unsupported-option\n' "$log"
+      grep -Eqi 'no such file|not found|cannot open|can.t open|doesn.t exist' "$file" && printf 'DT_FAILURE_CATEGORY %s missing-resource\n' "$log"
+      grep -Eqi 'no space left|cannot allocate memory|out of memory' "$file" && printf 'DT_FAILURE_CATEGORY %s resource-limit\n' "$log"
+      grep -Eqi 'innodb.*(error|fail)|plugin.*(error|fail)' "$file" && printf 'DT_FAILURE_CATEGORY %s engine-or-plugin\n' "$log"
+      grep -Eqi 'can.t connect|connection refused|timed out' "$file" && printf 'DT_FAILURE_CATEGORY %s connection\n' "$log"
+      grep -Eqi 'access denied|authentication failed' "$file" && printf 'DT_FAILURE_CATEGORY %s authentication\n' "$log"
+      grep -Eqi 'script.mysql_install_db|installation of system tables failed' "$file" && printf 'DT_FAILURE_CATEGORY %s system-tables\n' "$log"
+      true
+    done
+  fi
+}
+trap report_failure EXIT
+begin() { stage=$1; printf 'DT_STARTUP %s START\n' "$stage"; }
+passed() { printf 'DT_STARTUP %s PASS\n' "$stage"; }
+begin archive-extraction
 printf '%s  %s\n' a4334a234aeceea77d4087f5acc433e75506c6b1906111d72c2c4cfb94d5bd6f input.zip | sha256sum -c -
-busybox unzip -q input.zip
+busybox unzip -q input.zip >extract.log 2>&1
+test -f PeopleRun-Durable-Transaction-Offline-v0.1/tests/acceptance.php
+passed
+begin mariadb-initialization
 mkdir db
-mariadb-install-db --no-defaults --datadir=/work/db --auth-root-authentication-method=normal --skip-test-db >/work/db-init.log 2>&1
-mariadbd --no-defaults --datadir=/work/db --socket=/run/db.sock --pid-file=/run/db.pid --skip-networking --innodb-buffer-pool-size=32M --innodb-log-file-size=8M --log-error=/work/db-error.log &
+mariadb-install-db --no-defaults --datadir=/work/db --auth-root-authentication-method=normal --skip-test-db >db-init.log 2>&1
+passed
+begin database-startup
+mariadbd --no-defaults --datadir=/work/db --socket=/run/db.sock --pid-file=/run/db.pid --skip-networking --innodb-buffer-pool-size=32M --innodb-log-file-size=8M --log-error=/work/db-error.log >db-server.log 2>&1 &
+db_pid=$!
+kill -0 "$db_pid"
+passed
+begin readiness
 i=0
-until mariadb-admin --socket=/run/db.sock --user=root ping >/dev/null 2>&1; do
+until mariadb-admin --socket=/run/db.sock --user=root ping >readiness.log 2>&1; do
+  kill -0 "$db_pid"
   i=$((i+1))
   test "$i" -lt 60
   sleep 1
 done
+passed
+begin provisioning
 pass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
-mariadb --socket=/run/db.sock --user=root <<SQL
+mariadb --socket=/run/db.sock --user=root >provisioning.log 2>&1 <<SQL
 CREATE DATABASE prtest_dt;
 CREATE USER 'prtest_dt'@'localhost' IDENTIFIED BY '$pass';
 GRANT ALL PRIVILEGES ON prtest_dt.* TO 'prtest_dt'@'localhost';
 SQL
-test "$(mariadb --socket=/run/db.sock --user=root --batch --skip-column-names -e "SELECT SUPPORT FROM information_schema.ENGINES WHERE ENGINE='InnoDB'")" = DEFAULT
+passed
+begin innodb
+mariadb --socket=/run/db.sock --user=root --batch --skip-column-names -e "SELECT SUPPORT FROM information_schema.ENGINES WHERE ENGINE='InnoDB'" >innodb.log 2>&1
+grep -qx DEFAULT innodb.log
+passed
+begin php
 cat >/work/php.ini <<'INI'
 memory_limit=128M
 disable_functions=mail,exec,shell_exec,system,passthru,popen
@@ -79,6 +122,18 @@ sendmail_path=/bin/false
 INI
 export PHPRC=/work/php.ini PR_TEST_ADMITTED=DISPOSABLE_SYNTHETIC_ONLY
 export PR_TEST_DB=prtest_dt PR_TEST_USER=prtest_dt PR_TEST_SOCKET=/run/db.sock PR_TEST_PASSWORD="$pass"
-php84 -r 'exit(in_array("mysql", PDO::getAvailableDrivers(), true) && function_exists("proc_open") ? 0 : 1);'
-php84 PeopleRun-Durable-Transaction-Offline-v0.1/tests/acceptance.php --run-disposable-15
+php84 -r 'exit(in_array("mysql", PDO::getAvailableDrivers(), true) && function_exists("proc_open") ? 0 : 1);' >php.log 2>&1
+passed
+begin harness-entry
+harness_status=0
+php84 PeopleRun-Durable-Transaction-Offline-v0.1/tests/acceptance.php --run-disposable-15 >harness.log 2>&1 || harness_status=$?
+# Retain only exact case identifiers and outcome tokens. Discard exception text.
+awk '
+  /^DT(0[1-9]|1[0-5]) PASS$/ { print; next }
+  /^DT(0[1-9]|1[0-5]) FAIL / { print $1, $2; next }
+  /^DT(0[1-9]|1[0-5]) CLEANUP (PASS|FAIL)$/ { print; next }
+  /^([0-9]|1[0-5])\/15 PASS; CLEANUP (PASS|FAIL)$/ { print }
+' harness.log
+test "$harness_status" -eq 0 || exit "$harness_status"
+passed
 SH

@@ -1,4 +1,4 @@
-name: Durable Transaction v0.1 isolated acceptance
+name: Durable Transaction v0.1 instrumented recovery
 on:
   push:
     branches: [dt-v01-acceptance]
@@ -24,7 +24,7 @@ jobs:
           path=$(mktemp -d "$RUNNER_TEMP/dt-v01.XXXXXX")
           printf 'DT_PRIVATE_DIR=%s\n' "$path" >> "$GITHUB_ENV"
           /usr/bin/python3 .github/dt/private_receive.py "$path/input.zip"
-      - name: Execute DT01 through DT15
+      - name: Instrument startup and execute DT01 through DT15
         run: bash .github/dt/run.sh "$DT_PRIVATE_DIR/input.zip"
       - name: Verify private workspace teardown
         if: always()
